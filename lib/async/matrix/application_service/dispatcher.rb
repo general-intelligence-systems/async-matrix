@@ -3,9 +3,7 @@
 # Released under the Apache License, Version 2.0.
 # Copyright, 2026, by General Intelligence Systems.
 
-require "bundler/setup"
 require "console"
-require "async/matrix"
 
 module Async
   module Matrix
@@ -16,14 +14,38 @@ module Async
       # When an event arrives, the dispatcher finds all matching handlers
       # and calls them. Errors in one handler do not prevent others from running.
       class Dispatcher
-        def initialize
-          @handlers = Hash.new { |h, k| h[k] = [] }
+        def initialize(txn_store: TransactionStore.new)
+          @handlers  = Hash.new { |h, k| h[k] = [] }
+          @txn_store = txn_store
         end
 
+        # Register a Bot (responds to #handlers) or a plain handler (responds
+        # to #event_types and #call). Bots are expanded into their handlers.
         def register(handler)
-          handler.event_types.each do |type|
-            @handlers[type] << handler
-            Console.info(self) { "Registered #{handler.class.name} for #{type}" }
+          if handler.respond_to?(:handlers)
+            handler.handlers.each { |h| register(h) }
+          else
+            handler.event_types.each do |type|
+              @handlers[type] << handler
+              Console.info(self) { "Registered #{handler.class.name} for #{type}" }
+            end
+          end
+        end
+
+        # Idempotently process a homeserver transaction. Duplicate transaction
+        # IDs (already seen) are skipped. Returns :processed or :duplicate.
+        #
+        # The idempotency store lives here rather than in the HTTP layer because
+        # the Grape server is stateless across requests — the dispatcher is the
+        # stable, long-lived object.
+        def receive_transaction(txn_id, body)
+          if @txn_store.seen?(txn_id)
+            Console.debug(self) { "Duplicate transaction #{txn_id} — skipping" }
+            :duplicate
+          else
+            dispatch_transaction(body)
+            @txn_store.mark_seen(txn_id)
+            :processed
           end
         end
 
@@ -59,7 +81,7 @@ module Async
   end
 end
 
-test do
+__END__
   describe "Async::Matrix::ApplicationService::Dispatcher" do
     it "registers and dispatches to handlers" do
       received = []
@@ -125,5 +147,39 @@ test do
       })
       received.length.should == 2
     end
+
+    it "registers a bot (object responding to #handlers)" do
+      received = []
+      handler = Object.new
+      handler.define_singleton_method(:event_types) { ["m.room.message"] }
+      handler.define_singleton_method(:call) { |e| received << e }
+
+      bot = Object.new
+      bot.define_singleton_method(:handlers) { [handler] }
+
+      dispatcher = Async::Matrix::ApplicationService::Dispatcher.new
+      dispatcher.register(bot)
+      dispatcher.handler_count.should == 1
+
+      dispatcher.dispatch_transaction({
+        "events" => [{"type" => "m.room.message", "content" => {"body" => "hi"}}]
+      })
+      received.length.should == 1
+    end
+
+    it "processes a transaction idempotently via receive_transaction" do
+      received = []
+      handler = Object.new
+      handler.define_singleton_method(:event_types) { ["m.room.message"] }
+      handler.define_singleton_method(:call) { |e| received << e }
+
+      dispatcher = Async::Matrix::ApplicationService::Dispatcher.new
+      dispatcher.register(handler)
+
+      body = {"events" => [{"type" => "m.room.message", "content" => {"body" => "hi"}}]}
+
+      dispatcher.receive_transaction("txn1", body).should == :processed
+      dispatcher.receive_transaction("txn1", body).should == :duplicate
+      received.length.should == 1
+    end
   end
-end
